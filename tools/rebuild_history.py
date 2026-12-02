@@ -10,6 +10,7 @@ source branch and the working tree are never touched.
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -102,6 +103,10 @@ def append_day(repo, out, last, meta, device, published):
     are unlinked unless exported with --with-prompts), so its lines are never replayed."""
     end = device_files(repo, last, device)
     manifest = json.loads(end.get("manifest.json", b"{}") or b"{}")
+    segmented = sorted(p for p in end if re.fullmatch(r"[a-z_-]+\.\d+\.jsonl", p))
+    if segmented:
+        # The tool rebuilds single-file logs (format 2); replaying only their legacy files would drop these rows
+        raise SystemExit(f"{device}: {segmented[0]} is a format 3 segment; rebuild_history only rebuilds format 2 history")
     lines = 0
 
     seen = {t["key"] for t in rows_of(out.get("tombstones.jsonl"))}
@@ -140,7 +145,7 @@ def append_day(repo, out, last, meta, device, published):
         lines += len(rows)
 
     out["manifest.json"] = (json.dumps({
-        "format": cm.FORMAT, "device_id": device, "device_name": manifest.get("device_name"),
+        "format": 2, "device_id": device, "device_name": manifest.get("device_name"),
         "claude_mem_version": manifest.get("claude_mem_version"), "counts": live,
     }, indent=2, sort_keys=True) + "\n").encode("utf-8")
     return lines, len(fresh_tombstones), manifest.get("device_name") or device

@@ -28,7 +28,11 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-FORMAT = 2
+# Format 3 splits each log into `<name>.NNNN.jsonl` segments of at most SEGMENT_BYTES; format 2 files stay as
+# segment 0 and are never written again. GitHub rejects files over 100 MB, so a segment stays far below that.
+FORMAT_READ = 3
+FORMAT_WRITE = 3
+SEGMENT_BYTES = 25 * 1024 * 1024
 WORK_VIEW_LOG = "work-view.jsonl"
 BATCH_BYTES = 4 * 1024 * 1024
 DEVICES_DIR = Path("claude-mem") / "devices"
@@ -465,6 +469,28 @@ def read_jsonl(path):
         return []
 
 
+def segments(path):
+    """A published log in reading order: `<name>.jsonl` (format 2 and older, never written again in format 3),
+    then `<name>.0001.jsonl`, `<name>.0002.jsonl`, … by number, so "last line wins" holds across files."""
+    path = Path(path)
+    stem = path.name.removesuffix(".jsonl")
+    numbered = re.compile(rf"{re.escape(stem)}\.(\d+)\.jsonl")
+    found = []
+    try:
+        for p in path.parent.iterdir():
+            m = numbered.fullmatch(p.name)
+            if m and p.is_file():
+                found.append((int(m.group(1)), p))
+    except OSError:
+        pass
+    return ([path] if path.is_file() else []) + [p for _, p in sorted(found)]
+
+
+def read_segments(path):
+    """Every row of a published log across its segments, oldest first."""
+    return [row for p in segments(path) for row in read_jsonl(p)]
+
+
 def jsonl(rows):
     return "".join(json.dumps(r, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n" for r in rows)
 
@@ -487,16 +513,57 @@ def append_text(path, text):
         f.write(("\n" if needs_newline else "") + text)
 
 
+def segment_path(path, number):
+    path = Path(path)
+    return path.with_name(f"{path.name.removesuffix('.jsonl')}.{number:04d}.jsonl")
+
+
+def split_segments(last_number, last_size, text, cap=None):
+    """Lines of `text` as (segment number, text) chunks: fill the open segment to `cap`, then open the next.
+
+    `last_number` is 0 when only the legacy `<name>.jsonl` exists (or nothing does); that file is never written,
+    so the first chunk then goes to segment 1. A line longer than `cap` raises before anything is split."""
+    cap = SEGMENT_BYTES if cap is None else cap
+    number, size = max(last_number, 1), last_size if last_number else 0
+    chunks, current = [], []
+    for line in text.splitlines(keepends=True):
+        length = len(line.encode("utf-8"))
+        if length > cap:
+            raise CmSyncError(f"one published line is {length} bytes, over the {cap}-byte segment cap: {line[:80]!r}…")
+        if size + length > cap and (current or size):
+            if current:
+                chunks.append((number, "".join(current)))
+                current = []
+            number, size = number + 1, 0
+        current.append(line)
+        size += length
+    if current:
+        chunks.append((number, "".join(current)))
+    return chunks
+
+
+def append_segmented(path, text):
+    """Append lines to the newest numbered segment of the log `path` names, opening the next at SEGMENT_BYTES."""
+    if not text:
+        return
+    numbered = segments(path)[1 if Path(path).is_file() else 0:]
+    last = numbered[-1] if numbered else None
+    last_number = int(last.name.removesuffix(".jsonl").rsplit(".", 1)[1]) if last else 0
+    last_size = last.stat().st_size if last else 0
+    for number, chunk in split_segments(last_number, last_size, text):
+        append_text(segment_path(path, number), chunk)
+
+
 def fold_jsonl(path, kind, dead=frozenset()):
     """Published files keep every version of a row: the last line per key wins and tombstoned keys drop out."""
     rows = {}
-    for row in read_jsonl(path):
+    for row in read_segments(path):
         rows[row_key(kind, row)] = row
     return {k: r for k, r in rows.items() if k not in dead}
 
 
 def tombstone_keys(device_path):
-    return {t["key"] for t in read_jsonl(device_path / "tombstones.jsonl")}
+    return {t["key"] for t in read_segments(device_path / "tombstones.jsonl")}
 
 
 def live_rows(device_path, kind):
@@ -573,7 +640,7 @@ def work_view_entities(wv_dir, resolved=frozenset()):
 def fold_entities(path):
     """Latest data per (kind, id) of a work-view log; a null data line removes the entity."""
     ents = {}
-    for row in read_jsonl(path):
+    for row in read_segments(path):
         key = (row["kind"], row["id"])
         if row.get("data") is None:
             ents.pop(key, None)
@@ -602,7 +669,7 @@ def work_view_from_entities(ents):
 
 def device_work_view(device_path):
     """Another device's work-view: its append log, else the snapshot folder older cm-sync versions wrote."""
-    if (device_path / WORK_VIEW_LOG).is_file():
+    if segments(device_path / WORK_VIEW_LOG):
         return work_view_from_entities(fold_entities(device_path / WORK_VIEW_LOG))
     if (device_path / "work-view").is_dir():
         return work_view_from_entities(work_view_entities(device_path / "work-view"))
@@ -620,15 +687,15 @@ def export_work_view(cfg, out_dir, db_path):
     now = int(time.time())
     rows = [{"at": now, "data": data, "id": i, "kind": k} for (k, i), data in sorted(current.items()) if have.get((k, i)) != data]
     rows += [{"at": now, "data": None, "id": i, "kind": k} for (k, i) in sorted(have) if (k, i) not in current]
-    append_text(path, jsonl(rows))
+    append_segmented(path, jsonl(rows))
     return len(rows)
 
 
 def export(cfg, state, worker=None, with_prompts=False, allow_unredacted=False, exclude_flagged=False):
     device = state.require_device()
     own_format = read_json(device_dir(cfg, device["id"]) / "manifest.json", {}).get("format", 1)
-    if own_format > FORMAT:
-        raise CmSyncError(f"this device's folder is format {own_format}, newer than this cm-sync ({FORMAT}): update cm-sync")
+    if own_format > FORMAT_READ:
+        raise CmSyncError(f"this device's folder is format {own_format}, newer than this cm-sync ({FORMAT_READ}): update cm-sync")
     if not cfg.redaction_enabled and not allow_unredacted:
         raise CmSyncError(
             "claude-mem redaction is off (CLAUDE_MEM_REDACT_ENABLED), so secrets may be in your memory.\n"
@@ -702,7 +769,7 @@ def export(cfg, state, worker=None, with_prompts=False, allow_unredacted=False, 
                  for kind in KINDS}
 
     out = device_dir(cfg, device["id"])
-    old_tombstones = read_jsonl(out / "tombstones.jsonl")
+    old_tombstones = read_segments(out / "tombstones.jsonl")
     known = {t["key"] for t in old_tombstones}
     now = int(time.time())
     new_tombstones = [{"kind": kind, "key": key, "at": now}
@@ -715,15 +782,15 @@ def export(cfg, state, worker=None, with_prompts=False, allow_unredacted=False, 
         path = out / f"{kind}.jsonl"
         have = fold_jsonl(path, kind)
         fresh = [] if kind == "prompts" and not with_prompts else [(k, r) for k, r in published[kind] if have.get(k) != r]
-        append_text(path, jsonl(r for _, r in fresh))
+        append_segmented(path, jsonl(r for _, r in fresh))
         appended[kind] = len(fresh)
         live[kind] = len({k for k in have.keys() | {k for k, _ in fresh} if k not in dead})
-    append_text(out / "tombstones.jsonl", jsonl(new_tombstones))
+    append_segmented(out / "tombstones.jsonl", jsonl(new_tombstones))
     appended["work_view"] = export_work_view(cfg, out, cfg.db_path)
 
     version = (worker.health() or {}).get("version") if worker else None
     manifest = {
-        "format": FORMAT,
+        "format": FORMAT_WRITE,
         "device_id": device["id"],
         "device_name": device["name"],
         "claude_mem_version": version or read_json(out / "manifest.json", {}).get("claude_mem_version"),
@@ -889,8 +956,8 @@ def import_work_view(cfg, state, db_path, other_device_dirs):
 def _readable(device_path):
     """Skip a device written by a newer cm-sync: its files may mean something this version doesn't know."""
     version = read_json(device_path / "manifest.json", {}).get("format", 1)
-    if version > FORMAT:
-        warn(f"skipping {device_path.name}: format {version} is newer than this cm-sync ({FORMAT}); update cm-sync")
+    if version > FORMAT_READ:
+        warn(f"skipping {device_path.name}: format {version} is newer than this cm-sync ({FORMAT_READ}); update cm-sync")
         return False
     return True
 
@@ -903,15 +970,16 @@ def import_all(cfg, state, worker, full=False):
         step("Imported", paint("nothing, no other devices in " + tilde(cfg.devices_root), "dim"))
         return {"imported": 0, "skipped": 0, "rejected": 0, "deleted": 0}
 
+    # A skipped device's tombstones may sit in files this version does not read; apply none of them
+    devices = [d for d in devices if _readable(d)]
     tombstones = {}
     for d in devices:
-        for t in read_jsonl(d / "tombstones.jsonl"):
+        for t in read_segments(d / "tombstones.jsonl"):
             tombstones[t["key"]] = t.get("kind", "observations")
     blocked = set(tombstones) | state.tombstoned
     known = set() if full else state.imported
 
     totals = {"imported": 0, "skipped": 0, "rejected": 0, "deleted": 0}
-    devices = [d for d in devices if _readable(d)]
     for d in devices:
         manifest = read_json(d / "manifest.json", {})
         name = manifest.get("device_name") or d.name
@@ -1232,6 +1300,7 @@ def pull(cfg):
 
 
 TOMBSTONE_KEY = re.compile(r"[0-9a-f]{32}")
+TOMBSTONE_FILE = re.compile(r"tombstones(\.\d+)?\.jsonl")
 GITLEAKS_ALLOWED = "gitleaks-allowed.keys"
 
 
@@ -1271,7 +1340,7 @@ def run_gitleaks(path, state_dir):
         allowed = set()
     # Tombstone keys are row_key() hashes that cm-sync writes itself; generic-api-key mistakes them for keys
     findings = [f for f in gitleaks_findings(path)
-                if not (Path(f.get("File", "")).name == "tombstones.jsonl" and TOMBSTONE_KEY.fullmatch(f.get("Secret", "")))
+                if not (TOMBSTONE_FILE.fullmatch(Path(f.get("File", "")).name) and TOMBSTONE_KEY.fullmatch(f.get("Secret", "")))
                 and gitleaks_key(f) not in allowed]
     if not findings:
         return
@@ -1634,7 +1703,7 @@ def status(cfg, state, worker):
         version_width = max((len(version) for _, _, version, *_ in devices), default=0)
         for name, mine, version, manifest, d in devices:
             counts = manifest.get("counts", {})
-            tomb = len(read_jsonl(d / "tombstones.jsonl"))
+            tomb = len(read_segments(d / "tombstones.jsonl"))
             print("  " + paint(name, "green" if mine else "bold") + paint(mine, "dim")
                   + " " * (name_width - len(name + mine) + 2)
                   + paint(f"{version:<{version_width}}", "dim") + "  "

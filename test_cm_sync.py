@@ -215,11 +215,11 @@ class CmSyncTests(unittest.TestCase):
         self.a.sql("DELETE FROM observations WHERE id = ?", obs)
         result = self.a.export()
         self.assertEqual(result["tombstones"], 1)
-        tombstones = cm.read_jsonl(self.a.device_dir() / "tombstones.jsonl")
+        tombstones = cm.read_segments(self.a.device_dir() / "tombstones.jsonl")
         self.assertEqual([t["kind"] for t in tombstones], ["observations"])
         self.assertEqual(self.rows(self.a, "observations"), [])
         self.a.export()
-        self.assertEqual(len(cm.read_jsonl(self.a.device_dir() / "tombstones.jsonl")), 1)
+        self.assertEqual(len(cm.read_segments(self.a.device_dir() / "tombstones.jsonl")), 1)
 
     def test_import_skips_tombstoned_rows_and_deletes_local_copy(self):
         self.a.add_session()
@@ -796,12 +796,12 @@ class CmSyncTests(unittest.TestCase):
         self.a.sql("UPDATE sdk_sessions SET status = 'completed', completed_at_epoch = 9")
         self.a.export()
         after = self.bytes_of(self.a)
-        for name in ("observations.jsonl", "sessions.jsonl", "tombstones.jsonl"):
+        for name in ("observations.0001.jsonl", "sessions.0001.jsonl", "tombstones.0001.jsonl"):
             self.assertTrue(after[name].startswith(before.get(name, b"")), name)
         self.assertEqual(sorted(r["title"] for r in self.rows(self.a, "observations")), ["keep", "later"])
-        self.assertEqual(len(cm.read_jsonl(self.a.device_dir() / "observations.jsonl")), 3)
+        self.assertEqual(len(cm.read_segments(self.a.device_dir() / "observations.jsonl")), 3)
         # the session row changed without changing its key: one more line, last one wins
-        self.assertEqual(len(cm.read_jsonl(self.a.device_dir() / "sessions.jsonl")), 2)
+        self.assertEqual(len(cm.read_segments(self.a.device_dir() / "sessions.jsonl")), 2)
         self.assertEqual([r["status"] for r in self.rows(self.a, "sessions")], ["completed"])
         self.assertEqual(self.a.export()["published"], dict.fromkeys(("sessions", "observations", "summaries", "prompts", "work_state", "work_view"), 0))
         self.assertEqual(cm.read_json(self.a.device_dir() / "manifest.json", {})["counts"]["observations"], 2)
@@ -834,11 +834,98 @@ class CmSyncTests(unittest.TestCase):
         self.a.export()
         manifest = self.a.device_dir() / "manifest.json"
         data = cm.read_json(manifest, {})
-        manifest.write_text(json.dumps(dict(data, format=cm.FORMAT + 1)))
+        manifest.write_text(json.dumps(dict(data, format=4)))
         result = cm.import_all(self.b.cfg, self.b.state, self.b.worker)
         self.assertEqual(result["imported"], 0)
         with self.assertRaises(cm.CmSyncError):
             self.a.export()
+
+    def test_format_3_is_read_and_a_skipped_device_applies_no_tombstones(self):
+        self.a.add_session()
+        self.a.add_observation("one")
+        self.a.export()
+        manifest = self.a.device_dir() / "manifest.json"
+        data = cm.read_json(manifest, {})
+        manifest.write_text(json.dumps(dict(data, format=3)))
+        self.assertEqual(cm.import_all(self.b.cfg, self.b.state, self.b.worker)["imported"], 1)
+        self.a.export()
+        # A newer device's tombstone, in a segment: skipped with its device, never applied
+        key = next(iter(self.b.state.imported))
+        (self.a.device_dir() / "tombstones.0001.jsonl").write_text(cm.jsonl([{"at": 1, "key": key, "kind": "observations"}]))
+        manifest.write_text(json.dumps(dict(data, format=4)))
+        with contextlib.redirect_stderr(io.StringIO()):
+            cm.import_all(self.b.cfg, self.b.state, self.b.worker)
+        self.assertNotIn(key, self.b.state.tombstoned)
+        manifest.write_text(json.dumps(dict(data, format=3)))
+        cm.import_all(self.b.cfg, self.b.state, self.b.worker)
+        self.assertIn(key, self.b.state.tombstoned)
+
+    def test_split_segments_fills_the_open_segment_then_opens_the_next(self):
+        lines = "".join(f"{i:07d}\n" for i in range(6))  # 8 bytes a line
+        self.assertEqual(cm.split_segments(0, 0, lines, cap=24),
+                         [(1, lines[:24]), (2, lines[24:48])])
+        self.assertEqual(cm.split_segments(3, 16, lines, cap=24),
+                         [(3, lines[:8]), (4, lines[8:32]), (5, lines[32:])])
+        self.assertEqual(cm.split_segments(2, 24, "x\n", cap=24), [(3, "x\n")])
+        with self.assertRaisesRegex(cm.CmSyncError, "over the 4-byte segment cap"):
+            cm.split_segments(0, 0, "ok\nway too long\n", cap=4)
+
+    def test_export_writes_numbered_segments_and_never_the_legacy_file(self):
+        self.a.add_session()
+        for i in range(4):
+            self.a.add_observation(f"obs {i}", epoch=100 + i)
+        legacy = self.a.device_dir() / "observations.jsonl"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text(cm.jsonl([{"title": "older format-2 row", "memory_session_id": "mem-s0", "created_at_epoch": 1}]))
+        before = legacy.read_bytes()
+        with mock.patch.object(cm, "SEGMENT_BYTES", 600):
+            self.a.export()
+            self.a.add_observation("obs 4", epoch=200)
+            self.a.export()
+        self.assertEqual(legacy.read_bytes(), before)
+        names = sorted(p.name for p in self.a.device_dir().glob("observations.*.jsonl"))
+        self.assertGreater(len(names), 1)
+        self.assertEqual(names[0], "observations.0001.jsonl")
+        for p in self.a.device_dir().glob("*.jsonl"):
+            self.assertLessEqual(p.stat().st_size, max(600, len(before)), p.name)
+        self.assertEqual(cm.read_json(self.a.device_dir() / "manifest.json", {})["format"], 3)
+        titles = {r["title"] for r in self.rows(self.a, "observations")}
+        self.assertEqual(titles, {"older format-2 row", "obs 0", "obs 1", "obs 2", "obs 3", "obs 4"})
+        # Another device imports across the legacy file and every segment
+        self.assertEqual(cm.import_all(self.b.cfg, self.b.state, self.b.worker)["imported"], 6)
+
+    def test_tombstone_segments_keep_their_own_row_hashes_out_of_gitleaks_findings(self):
+        out, state_dir = self.root / "device", self.root / "state"
+        state_dir.mkdir()
+        key = "75c24ef67b437c5faeefc63517ffa027"
+        findings = [{"RuleID": "generic-api-key", "File": str(out / "tombstones.0003.jsonl"), "StartLine": 1,
+                     "Secret": key, "Match": f'key":"{key}"'}]
+
+        def fake_run(cmd, **_):
+            Path(cmd[cmd.index("--report-path") + 1]).write_text(json.dumps(findings))
+            return subprocess.CompletedProcess(cmd, 1, "", "leaks found")
+
+        with mock.patch.object(cm.shutil, "which", return_value="/usr/bin/gitleaks"), \
+                mock.patch.object(cm.subprocess, "run", side_effect=fake_run):
+            cm.run_gitleaks(out, state_dir)
+
+    def test_segments_read_legacy_first_then_by_number(self):
+        d = self.root / "segdev"
+        d.mkdir()
+        row = {"at": 1, "id": "g", "kind": "progress"}
+        (d / cm.WORK_VIEW_LOG).write_text(cm.jsonl([dict(row, data={"v": 1})]))
+        # By string "work-view.10" sorts before "work-view.9"; by number it is the newest
+        (d / "work-view.9.jsonl").write_text(cm.jsonl([dict(row, data={"v": 2})]))
+        (d / "work-view.10.jsonl").write_text(cm.jsonl([dict(row, data={"v": 3})]))
+        (d / "work-view.notes.jsonl").write_text("not a segment\n")
+        self.assertEqual([p.name for p in cm.segments(d / cm.WORK_VIEW_LOG)],
+                         ["work-view.jsonl", "work-view.9.jsonl", "work-view.10.jsonl"])
+        self.assertEqual(cm.fold_entities(d / cm.WORK_VIEW_LOG)[("progress", "g")], {"v": 3})
+        (d / "tombstones.0001.jsonl").write_text(cm.jsonl([{"at": 1, "key": "k1", "kind": "observations"}]))
+        self.assertEqual(cm.tombstone_keys(d), {"k1"})
+        # Segments alone, with no legacy file, still make a work-view
+        (d / cm.WORK_VIEW_LOG).unlink()
+        self.assertEqual(cm.device_work_view(d)["progress"], {"g": {"v": 3}})
 
     # ---------------------------------------------------------------- work-view log
 
@@ -850,12 +937,14 @@ class CmSyncTests(unittest.TestCase):
         (wv / "story.json").write_text(json.dumps({"writtenAt": "1", "preferences": [{"preference": "P", "timesSeen": 1}]}))
         self.assertEqual(self.a.export()["published"]["work_view"], 4)
         log = self.a.device_dir() / cm.WORK_VIEW_LOG
-        first = log.read_bytes()
+        segment = cm.segment_path(log, 1)
+        first = segment.read_bytes()
+        self.assertFalse(log.exists())
         self.assertEqual(self.a.export()["published"]["work_view"], 0)
         (wv / "progress" / "g_1.json").write_text(json.dumps({"percent": 40, "checkedAt": "2"}))
         (wv / "progress" / "g_2.json").unlink()
         self.assertEqual(self.a.export()["published"]["work_view"], 2)
-        self.assertTrue(log.read_bytes().startswith(first))
+        self.assertTrue(segment.read_bytes().startswith(first))
         ents = cm.fold_entities(log)
         self.assertEqual(ents[("progress", "g_1.json")]["percent"], 40)
         self.assertNotIn(("progress", "g_2.json"), ents)
