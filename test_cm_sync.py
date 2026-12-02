@@ -1271,6 +1271,15 @@ class RebuildToolsTests(unittest.TestCase):
         self.assertNotEqual(again.returncode, 0)
         self.assertEqual(self.run_tool("rebuild_history.py", "--source", "main", "--dest", "rebuilt", "--replace").returncode, 0)
 
+    def test_rebuild_stops_on_a_format_3_segment_and_writes_no_branch(self):
+        self.history()
+        self.commit("cm-sync: PC +1 rows", "2026-11-05T10:00:00+01:00",
+                    {"claude-mem/devices/d1/observations.0001.jsonl": cm.jsonl([self.obs("d", 4)])})
+        built = self.run_tool("rebuild_history.py", "--source", "main", "--dest", "rebuilt")
+        self.assertNotEqual(built.returncode, 0)
+        self.assertIn("observations.0001.jsonl is a format 3 segment", built.stderr)
+        self.assertNotEqual(self.git("rev-parse", "--verify", "-q", "rebuilt", check=False).returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
