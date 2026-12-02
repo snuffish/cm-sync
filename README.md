@@ -41,7 +41,7 @@ cm-sync         # same as `cm-sync sync`
 - Work-view ledger and rule suggestions sync too: `~/.claude-mem/work-view/` (`story.json`, `request-groups.json`, `progress/`, `alignment.json`) is published as `work-view.jsonl` under each device's folder: one line per changed entity (a progress group, a request group, a conversation, a rule suggestion, the alignment, the story text), and a line with null data when an entity goes away. On import, unreviewed rule suggestions ("Needs your decision") are shared across devices, and any rule resolved on any device (`on`, `off`, `dismissed`, `replaced` in `work_state_entries`) is automatically pruned from `story.json`. Request groups and conversations are additively unioned, progress entries pick the newest check-in, and alignment picks the latest.
 - Deleting a row on the device that created it publishes a tombstone, and the other devices delete their copy on the next import.
 - Export refuses to run while claude-mem redaction is off and skips `sensitive` observations. When a row looks like a secret it asks whether to delete it, otherwise it aborts (`--exclude-flagged` keeps those rows local instead).
-- `sync` scans this device's folder with `gitleaks` before committing. Without gitleaks on PATH it commits nothing and stops; set `CM_SYNC_NO_GITLEAKS=1` to publish unscanned on a device that cannot install it (each such run warns). Tombstone keys (cm-sync's own row hashes) are never flagged. For any other finding, a terminal run asks whether it is a false positive; a yes stores the rule and a SHA-256 of the match (never the match itself) in `gitleaks-allowed.keys` in the state dir, so that finding no longer blocks a sync on this device even when its line moves. Hook runs have no terminal, so they abort and list the findings.
+- `sync` stages this device's folder and scans only the lines that staging adds (`git diff --cached -U0`, so rows an aborted run left uncommitted are scanned too, and a scan costs the same however large the history is) with `gitleaks` before committing. It stops, with nothing left staged, on a finding, on binary data or on a scan error. Without gitleaks on PATH it commits nothing and stops; set `CM_SYNC_NO_GITLEAKS=1` to publish unscanned on a device that cannot install it (each such run warns). Tombstone keys (cm-sync's own row hashes) are never flagged. For any other finding, a terminal run asks whether it is a false positive; a yes stores the rule and a SHA-256 of the match (never the match itself) in `gitleaks-allowed.keys` in the state dir, so that finding no longer blocks a sync on this device even when its line moves. Hook runs have no terminal, so they abort and list the findings.
 - Memory notes sync too. Before each pull, `sync` commits changed notes (top-level `*.md`, `unslop-voice/`, `.gitattributes`) in their own `memory: <device> +added ~changed -deleted` commit, so the pull has none of them to stash. It first keeps `MEMORY.md` in step with the files: a line is added for an unindexed note (from its `description`) and dropped when its file is gone; lines that stay are never rewritten. Frontmatter problems (missing name, description or type, name not matching the file, a type outside user/feedback/project/reference) and duplicate index lines print a warning. A gitleaks finding in a note blocks the commit like one in a device folder. Add `MEMORY.md merge=union` to the memory repo's `.gitattributes` so two devices adding index lines don't conflict.
 - Nothing else in the memory repo is staged: the device commit takes only this device's folder.
 - One run at a time: `export`, `import` and `sync` take a lock (`cm-sync.lock` in the state dir), so two sessions' hooks that fire together run one after the other. A run that has waited 30 seconds for the lock stops without changing anything. A git command that loses `.git/index.lock` to another git process (an editor, a `git status`) is retried for about five seconds before the run fails.
@@ -70,6 +70,14 @@ python3 tools/verify_rebuild.py ~/.claude-memory main rebuilt   # exit 1 on any 
 ```
 
 Publishing the branch is a force-push: stop every device's sync first, then re-clone the memory repo on the other devices.
+
+## Growth simulation
+
+`tools/simulate_growth.py` runs one synthetic device through many syncs in format 2 and format 3 and prints the largest file, seconds per sync and gitleaks seconds per sync. It exits 1 when a format 3 file passes the segment cap or the format 3 gitleaks time grows with history:
+
+```bash
+python3 tools/simulate_growth.py --syncs 40 --mb 0.5 --cap-mb 4 --gitleaks-every 5
+```
 
 ## Tests
 

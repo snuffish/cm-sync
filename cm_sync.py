@@ -1324,7 +1324,49 @@ def gitleaks_findings(path):
             raise CmSyncError(f"gitleaks failed on {path}, nothing was committed:\n{result.stderr.strip()}")
 
 
-def run_gitleaks(path, state_dir):
+HUNK = re.compile(r"@@ -\S+ \+(\d+)")
+
+
+def staged_additions(cfg, rel, dest):
+    """Write the lines the index adds under rel to dest, one file per path; return {file: (path, [real line numbers])}."""
+    out = git(cfg, "diff", "--cached", "-U0", "--text", "--no-ext-diff", "--no-renames", "--no-color", "--", rel).stdout
+    lines_of, current, number = {}, None, 0
+    for line in out.splitlines():
+        if line.startswith("Binary files"):
+            raise CmSyncError(f"git sees binary data under {rel}, so it cannot be scanned and nothing was committed:\n{line}")
+        if line.startswith("+++ "):
+            current = None if line == "+++ /dev/null" else line[6:]
+            if current is not None:
+                lines_of.setdefault(current, [])
+        elif current is not None and line.startswith("@@"):
+            m = HUNK.match(line)
+            if m:
+                number = int(m.group(1))
+        elif current is not None and line.startswith("+"):
+            lines_of[current].append((number, line[1:]))
+            number += 1
+    numbers = {}
+    for name, rows in lines_of.items():
+        target = Path(dest) / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("".join(text + "\n" for _, text in rows), encoding="utf-8")
+        numbers[str(target)] = (name, [n for n, _ in rows])
+    return numbers
+
+
+def staged_findings(cfg, rel):
+    """gitleaks over only the lines this commit adds, reported against the real files and line numbers."""
+    with tempfile.TemporaryDirectory(prefix="cm-sync-added-") as tmp:
+        numbers = staged_additions(cfg, rel, tmp)
+        found = []
+        for f in gitleaks_findings(tmp):
+            name, rows = numbers.get(f.get("File", ""), (Path(f.get("File", "")).name, []))
+            line = f.get("StartLine") or 0
+            found.append(dict(f, File=str(cfg.repo / name), StartLine=rows[line - 1] if 0 < line <= len(rows) else line))
+        return found
+
+
+def run_gitleaks(path, state_dir, scan=None):
     if not shutil.which("gitleaks"):
         if os.environ.get(NO_GITLEAKS_ENV) == "1":
             warn(f"gitleaks is not installed; publishing {tilde(path)} unscanned ({NO_GITLEAKS_ENV}=1)")
@@ -1339,7 +1381,7 @@ def run_gitleaks(path, state_dir):
     except OSError:
         allowed = set()
     # Tombstone keys are row_key() hashes that cm-sync writes itself; generic-api-key mistakes them for keys
-    findings = [f for f in gitleaks_findings(path)
+    findings = [f for f in (scan() if scan else gitleaks_findings(path))
                 if not (TOMBSTONE_FILE.fullmatch(Path(f.get("File", "")).name) and TOMBSTONE_KEY.fullmatch(f.get("Secret", "")))
                 and gitleaks_key(f) not in allowed]
     if not findings:
@@ -1508,8 +1550,13 @@ def publish(cfg, state, worker, device, export_args):
     result = export(cfg, state, worker, **export_args)
 
     rel = (DEVICES_DIR / device["id"]).as_posix()
-    run_gitleaks(cfg.repo / rel, cfg.state_dir)
     git(cfg, "add", "--", rel)
+    try:
+        run_gitleaks(cfg.repo / rel, cfg.state_dir, scan=lambda: staged_findings(cfg, rel))
+    except BaseException:
+        # Leave nothing staged: an aborted run must not be committed unscanned by the next one
+        git(cfg, "reset", "--quiet", "--", rel, check=False)
+        raise
     committed = bool(git(cfg, "status", "--porcelain", "--", rel).stdout.strip())
     if committed:
         rows = sum(result["published"].values())

@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -962,6 +963,91 @@ class CmSyncTests(unittest.TestCase):
         wv = self.b.cfg.work_view_dir
         self.assertEqual(cm.read_json(wv / "progress" / "g_7.json", {})["percent"], 70)
         self.assertEqual(cm.read_json(wv / "alignment.json", {})["version"], 7)
+
+    # ---------------------------------------------------------------- diff-only gitleaks
+
+    def device_repo(self):
+        repo = self.notes_repo("devrepo")
+        dev = repo / "claude-mem" / "devices" / "x"
+        dev.mkdir(parents=True)
+        (dev / "observations.jsonl").write_text('{"a":1}\n{"a":2}\n{"a":3}\n')
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-q", "-m", "seed")
+        return SimpleNamespace(repo=repo, state_dir=self.root / "state"), dev, "claude-mem/devices/x"
+
+    def test_staged_additions_hold_only_new_lines_with_their_real_numbers(self):
+        cfg, dev, rel = self.device_repo()
+        with (dev / "observations.jsonl").open("a") as f:
+            f.write('{"a":4}\n{"a":5}\n')
+        (dev / "observations.0001.jsonl").write_text('{"b":1}\n')
+        self.git(cfg.repo, "add", "--", rel)
+        dest = self.root / "added"
+        numbers = cm.staged_additions(cfg, rel, dest)
+        by_name = {name: (rows, (dest / name).read_text()) for name, rows in numbers.values()}
+        self.assertEqual(by_name[rel + "/observations.jsonl"], ([4, 5], '{"a":4}\n{"a":5}\n'))
+        self.assertEqual(by_name[rel + "/observations.0001.jsonl"], ([1], '{"b":1}\n'))
+
+    def test_staged_findings_scan_only_added_lines_and_map_back_to_the_real_line(self):
+        cfg, dev, rel = self.device_repo()
+        with (dev / "observations.jsonl").open("a") as f:
+            f.write('{"a":4}\n{"a":5}\n')
+        self.git(cfg.repo, "add", "--", rel)
+        scanned = []
+
+        def fake_findings(path):
+            scanned.append(sorted(p.read_text() for p in Path(path).rglob("*.jsonl")))
+            file = next(Path(path).rglob("observations.jsonl"))
+            return [{"RuleID": "generic-api-key", "File": str(file), "StartLine": 2, "Secret": "s", "Match": "m"}]
+
+        with mock.patch.object(cm, "gitleaks_findings", side_effect=fake_findings):
+            found = cm.staged_findings(cfg, rel)
+        self.assertEqual(scanned, [['{"a":4}\n{"a":5}\n']])
+        self.assertEqual((found[0]["StartLine"], Path(found[0]["File"]).name), (5, "observations.jsonl"))
+
+    def test_staged_additions_fail_closed_on_binary_data(self):
+        cfg, dev, rel = self.device_repo()
+        (dev / "blob.jsonl").write_bytes(b"\x00\x01\x02" * 40)
+        self.git(cfg.repo, "add", "--", rel)
+        # --text makes git diff the bytes as lines, so the scan sees them rather than skipping the file
+        numbers = cm.staged_additions(cfg, rel, self.root / "added")
+        self.assertTrue(any(name.endswith("blob.jsonl") for name, _ in numbers.values()))
+        with mock.patch.object(cm, "git", return_value=SimpleNamespace(stdout="Binary files a/x and b/x differ\n")):
+            with self.assertRaisesRegex(cm.CmSyncError, "binary data"):
+                cm.staged_additions(cfg, rel, self.root / "added2")
+
+    def test_publish_blocked_by_a_leftover_secret_resets_the_index(self):
+        env = self.a
+        env.add_session()
+        env.add_observation("clean")
+        remote = self.root / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+        self.git(self.repo, "init", "-q", "-b", "main")
+        self.git(self.repo, "remote", "add", "origin", str(remote))
+        env.export()
+        rel = cm.DEVICES_DIR.as_posix() + "/" + env.state.device["id"]
+        finding = {"RuleID": "generic-api-key", "File": "x", "StartLine": 1, "Secret": "s", "Match": "m"}
+        with mock.patch.object(cm.shutil, "which", return_value="/usr/bin/gitleaks"), \
+                mock.patch.object(cm, "gitleaks_findings", return_value=[finding]), \
+                mock.patch.object(cm, "ask_tty", return_value=False), \
+                mock.patch.object(cm, "commit_notes", return_value=False), \
+                mock.patch.object(cm, "pull"), mock.patch.object(cm, "import_all"):
+            with self.assertRaises(cm.CmSyncError):
+                cm.publish(env.cfg, env.state, env.worker, env.state.device, {})
+        self.assertEqual(self.git(self.repo, "diff", "--cached", "--name-only"), "")
+        # The rows stay in the working tree, so the next run stages and scans them again
+        self.assertTrue(self.git(self.repo, "status", "--porcelain", "--", rel).strip())
+
+    @unittest.skipUnless(shutil.which("gitleaks"), "gitleaks is not installed")
+    def test_real_gitleaks_scans_only_the_added_line(self):
+        cfg, dev, rel = self.device_repo()
+        secret_line = ("{\"narrative\":\"RECENT_ITEMS_STORAGE_KEY = 'f3a9c81d7b2e4a5c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6'\"}\n")
+        (dev / "observations.0001.jsonl").write_text('{"fine":1}\n' + secret_line)
+        self.git(cfg.repo, "add", "--", rel)
+        found = cm.staged_findings(cfg, rel)
+        self.assertEqual([(Path(f["File"]).name, f["StartLine"]) for f in found], [("observations.0001.jsonl", 2)])
+        # Once committed, the same line is no longer new, so it is not scanned again
+        self.git(cfg.repo, "commit", "-q", "-m", "leaked")
+        self.assertEqual(cm.staged_findings(cfg, rel), [])
 
     # ---------------------------------------------------------------- notes
 
