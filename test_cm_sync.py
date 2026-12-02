@@ -327,6 +327,17 @@ class CmSyncTests(unittest.TestCase):
                 cm.run_gitleaks(out, state_dir)
             prompt.assert_not_called()
 
+    def test_missing_gitleaks_blocks_the_commit_unless_opted_out(self):
+        out, state_dir = self.root / "device", self.root / "state"
+        with mock.patch.object(cm.shutil, "which", return_value=None), mock.patch.object(cm.subprocess, "run") as run:
+            with mock.patch.dict(os.environ, {cm.NO_GITLEAKS_ENV: ""}), \
+                    self.assertRaisesRegex(cm.CmSyncError, f"not scanned and nothing was committed[\\s\\S]*{cm.NO_GITLEAKS_ENV}=1"):
+                cm.run_gitleaks(out, state_dir)
+            with mock.patch.dict(os.environ, {cm.NO_GITLEAKS_ENV: "1"}), contextlib.redirect_stderr(io.StringIO()) as err:
+                cm.run_gitleaks(out, state_dir)
+            self.assertIn("unscanned", err.getvalue())
+            run.assert_not_called()
+
     def test_export_refuses_without_redaction(self):
         self.a.cfg.settings["CLAUDE_MEM_REDACT_ENABLED"] = "false"
         with self.assertRaises(cm.CmSyncError):
@@ -541,6 +552,56 @@ class CmSyncTests(unittest.TestCase):
             cm.pull(cfg)
         with self.assertRaisesRegex(cm.CmSyncError, "unmerged files"):
             cm.pull(cfg)
+
+    def test_pull_recovers_a_rebase_cut_off_after_its_autostash(self):
+        repo = self.notes_repo("cut")
+        (repo / "a.md").write_text("a\n")
+        self.git(repo, "add", "a.md")
+        self.git(repo, "commit", "-q", "-m", "init")
+        (repo / "a.md").write_text("a\nlocal\n")
+        autostash = self.git(repo, "stash", "create").strip()
+        state = repo / ".git" / "rebase-merge"
+        state.mkdir()
+        (state / "autostash").write_text(autostash + "\n")
+        cfg = SimpleNamespace(repo=repo)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            cm.pull(cfg)
+        self.assertIn("interrupted pull", err.getvalue())
+        self.assertFalse(state.exists())
+        self.assertIn(autostash, self.git(repo, "stash", "list", "--format=%H").split())
+        self.assertEqual((repo / "a.md").read_text(), "a\nlocal\n")
+        # A rebase with its own state may be someone's work in progress: leave it alone
+        state.mkdir()
+        (state / "head-name").write_text("refs/heads/main\n")
+        with self.assertRaisesRegex(cm.CmSyncError, "rebase is in progress"):
+            cm.pull(cfg)
+        self.assertTrue(state.exists())
+
+    def test_next_run_reports_a_failed_or_cut_off_run_until_one_succeeds(self):
+        argv = ["--repo", str(self.repo), "--state-dir", str(self.a.state_dir), "import", "--no-pull", "--quiet"]
+        last_run = self.a.state_dir / cm.LAST_RUN_FILE
+
+        def run(**patch):
+            out = io.StringIO()
+            with mock.patch.object(cm, "import_all", **patch), contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                code = cm.main(argv)
+            return code, out.getvalue()
+
+        code, _ = run(side_effect=cm.CmSyncError("git pull failed:\nfatal: stuck"))
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(last_run.read_text())["error"], "git pull failed:\nfatal: stuck")
+        code, out = run(side_effect=cm.CmSyncError("git pull failed:\nfatal: stuck"))
+        self.assertIn("the import run at", out)
+        self.assertIn("failed: git pull failed:", out)
+        code, out = run(return_value={})
+        self.assertEqual(code, 0)
+        self.assertIn("failed: git pull failed:", out)
+        self.assertFalse(last_run.exists())
+        self.assertEqual(run(return_value={})[1], "")
+        # A run the hook timeout killed never cleared its record
+        last_run.write_text(json.dumps({"command": "sync", "started": "2026-12-01 22:58:00"}))
+        self.assertIn("the sync run at 2026-12-01 22:58:00 was cut off", run(return_value={})[1])
 
     def test_git_retries_while_another_process_holds_the_index_lock(self):
         repo = self.notes_repo("locked")
@@ -908,6 +969,43 @@ class CmSyncTests(unittest.TestCase):
         self.assertEqual(self.git(d.repo, "rev-parse", "HEAD"), self.git(remote, "rev-parse", "main"))
         subjects = self.git(d.repo, "log", "--format=%s").splitlines()
         self.assertEqual(sum(s.startswith("memory: ") for s in subjects), 2)
+        for key, value in cm.REPO_GIT_CONFIG:
+            self.assertEqual(self.git(d.repo, "config", "--local", "--get", key).strip(), value)
+
+    def test_maintain_packs_loose_objects_only_past_the_size_limit(self):
+        repo = self.notes_repo("big")
+        cfg = SimpleNamespace(repo=repo)
+        cm.configure_repo(cfg)
+        cm.configure_repo(cfg)
+        self.assertEqual(self.git(repo, "config", "--local", "--get-all", "gc.auto").strip(), "0")
+        big = repo / "observations.jsonl"
+        for i in range(5):
+            # Incompressible, growing like an append-only device file: each commit stores a full new loose copy
+            with open(big, "ab") as f:
+                f.write(os.urandom(64 * 1024).hex().encode() + b"\n")
+            self.git(repo, "add", "observations.jsonl")
+            self.git(repo, "commit", "-q", "-m", f"rows {i}")
+        loose = cm.loose_bytes(cfg)
+        self.assertGreater(loose, 1024 * 1024)
+        with mock.patch.object(cm, "LOOSE_PACK_BYTES", loose + 1):
+            cm.maintain(cfg)
+        self.assertEqual(cm.loose_bytes(cfg), loose)
+        # An unreachable fresh blob survives gc (gc.pruneExpire), like a blob a rebase orphaned
+        orphan = self.root / "orphan.bin"
+        orphan.write_bytes(os.urandom(256 * 1024))
+        self.git(repo, "hash-object", "-w", str(orphan))
+        loose = cm.loose_bytes(cfg)
+        with mock.patch.object(cm, "LOOSE_PACK_BYTES", loose):
+            cm.maintain(cfg)
+        left = cm.loose_bytes(cfg)
+        self.assertGreater(left, 0)
+        self.assertLess(left, 512 * 1024)
+        self.assertEqual(self.git(repo, "config", "--get", cm.LOOSE_FLOOR_KEY).strip(), str(left))
+        self.assertIn("rows 4", self.git(repo, "log", "-1", "--format=%s"))
+        # The leftover alone never triggers another gc
+        with mock.patch.object(cm, "LOOSE_PACK_BYTES", 1), mock.patch.object(cm, "step") as packed:
+            cm.maintain(cfg)
+        packed.assert_not_called()
 
 
 class RebuildToolsTests(unittest.TestCase):

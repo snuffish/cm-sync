@@ -112,9 +112,20 @@ RULES_ACTIVE_BY = ("owner", "approved")
 # Commands that write the repo or the state dir run one at a time; two sessions' hooks often fire together
 LOCKED_COMMANDS = ("export", "import", "sync")
 LOCK_FILE = "cm-sync.lock"
+# Hooks run cm-sync with `|| true`, so a failed or killed run would go unseen; the next run reports it
+LAST_RUN_FILE = "last-run.json"
 LOCK_WAIT_SECONDS = 30
 # Waits before retrying a git command that lost the race for .git/index.lock to another git process
 GIT_LOCK_RETRY_DELAYS = (0.1, 0.2, 0.4, 0.8, 1.5, 2)
+# Every device commit stores a full new copy of each grown jsonl file. git's own auto gc counts loose objects,
+# not bytes, so a few huge ones a sync never trigger it; cm-sync packs by size under its run lock instead.
+# A fetch of fewer objects than unpackLimit is exploded into loose ones; 1 keeps every fetch a pack.
+REPO_GIT_CONFIG = (("fetch.unpackLimit", "1"), ("transfer.unpackLimit", "1"), ("gc.auto", "0"))
+LOOSE_PACK_BYTES = 256 * 1024 * 1024
+# Loose bytes gc left behind (unreachable objects inside gc.pruneExpire); growth is measured from here
+LOOSE_FLOOR_KEY = "cm-sync.looseFloor"
+# Set to 1 to publish without a gitleaks scan on a device that cannot install it
+NO_GITLEAKS_ENV = "CM_SYNC_NO_GITLEAKS"
 
 QUIET = False
 WINDOWS = os.name == "nt"
@@ -133,6 +144,7 @@ STEPS = {
     "Published": ("↑", "green"),
     "Rules": ("↻", "green"),
     "Notes": ("✎", "yellow"),
+    "Packed": ("▣", "dim"),
 }
 
 
@@ -1184,8 +1196,24 @@ def require_no_conflicts(cfg):
     )
 
 
+def recover_interrupted_rebase(cfg):
+    """A pull killed mid-rebase (a hook timeout) leaves rebase state holding only its autostash; every later pull fails on it."""
+    for name in ("rebase-merge", "rebase-apply"):
+        path = Path(git(cfg, "rev-parse", "--git-path", name).stdout.strip())
+        if not path.is_absolute():
+            path = cfg.repo / path
+        if not path.is_dir():
+            continue
+        if (path / "head-name").exists():
+            raise CmSyncError(f"a rebase is in progress in {cfg.repo}: finish it (`git rebase --continue` or `--abort`), then run cm-sync again")
+        # --quit keeps the autostash as a stash entry and leaves HEAD, index and files alone
+        git(cfg, "rebase", "--quit")
+        warn(f"Recovered from an interrupted pull in {tilde(cfg.repo)}; its uncommitted changes are kept in `git stash list`")
+
+
 def pull(cfg):
     require_repo(cfg)
+    recover_interrupted_rebase(cfg)
     if not has_upstream(cfg):
         return
     require_no_conflicts(cfg)
@@ -1229,7 +1257,13 @@ def gitleaks_findings(path):
 
 def run_gitleaks(path, state_dir):
     if not shutil.which("gitleaks"):
-        return
+        if os.environ.get(NO_GITLEAKS_ENV) == "1":
+            warn(f"gitleaks is not installed; publishing {tilde(path)} unscanned ({NO_GITLEAKS_ENV}=1)")
+            return
+        raise CmSyncError(
+            f"gitleaks is not installed, so {tilde(path)} was not scanned and nothing was committed.\n"
+            f"Install gitleaks, or set {NO_GITLEAKS_ENV}=1 to publish without the scan."
+        )
     allowed_file = Path(state_dir) / GITLEAKS_ALLOWED
     try:
         allowed = set(allowed_file.read_text(encoding="utf-8").splitlines())
@@ -1361,8 +1395,44 @@ def commit_notes(cfg, device):
     return True
 
 
+def configure_repo(cfg):
+    for key, value in REPO_GIT_CONFIG:
+        if git(cfg, "config", "--local", "--get", key, check=False).stdout.strip() != value:
+            git(cfg, "config", "--local", key, value)
+
+
+def loose_bytes(cfg):
+    out = git(cfg, "count-objects", "-v").stdout
+    fields = dict(line.split(": ", 1) for line in out.splitlines() if ": " in line)
+    return int(fields.get("size", 0)) * 1024
+
+
+def maintain(cfg):
+    """Run gc once loose objects grow LOOSE_PACK_BYTES past what the last gc left; runs under the run lock."""
+    loose = loose_bytes(cfg)
+    floor = int(git(cfg, "config", "--local", "--get", LOOSE_FLOOR_KEY, check=False).stdout.strip() or 0)
+    if loose < floor:
+        # Something else packed or pruned since; measure from the lower point
+        git(cfg, "config", "--local", LOOSE_FLOOR_KEY, str(loose))
+        return
+    if loose - floor < LOOSE_PACK_BYTES:
+        return
+    started = time.monotonic()
+    git(cfg, "gc", "--quiet")
+    left = loose_bytes(cfg)
+    git(cfg, "config", "--local", LOOSE_FLOOR_KEY, str(left))
+    step("Packed", f"{(loose - left) // (1024 * 1024)} MB of loose objects in {time.monotonic() - started:.0f}s")
+
+
 def sync(cfg, state, worker, **export_args):
     device = state.require_device()
+    require_repo(cfg)
+    configure_repo(cfg)
+    publish(cfg, state, worker, device, export_args)
+    maintain(cfg)
+
+
+def publish(cfg, state, worker, device, export_args):
     notes_committed = commit_notes(cfg, device)
     pull(cfg)
     import_all(cfg, state, worker)
@@ -1419,7 +1489,8 @@ def setup(cfg, state, worker, assume_yes=False):
 
     pythons = ("py", "python") if WINDOWS else ("python3",)
     report(any(shutil.which(p) for p in pythons), f"{' or '.join(pythons)} on PATH (runs cm-sync)", "install Python 3.9+")
-    for tool, why in (("git", "syncs the memory repo"), ("bun", "claude-mem's worker needs it"), ("node", "claude-mem's hooks need it")):
+    for tool, why in (("git", "syncs the memory repo"), ("gitleaks", f"sync scans before publishing; {NO_GITLEAKS_ENV}=1 skips it"),
+                      ("bun", "claude-mem's worker needs it"), ("node", "claude-mem's hooks need it")):
         report(bool(shutil.which(tool)), f"{tool} on PATH ({why})", f"install {tool}")
 
     claude_settings = read_json(Path.home() / ".claude" / "settings.json", {})
@@ -1545,6 +1616,11 @@ def status(cfg, state, worker):
         last = git(cfg, "log", "-1", "--format=%h %cr", "--", str(DEVICES_DIR / device["id"]), check=False).stdout.strip()
         sha, _, when = last.partition(" ")
         row("Last push", f"{paint(sha, 'yellow')} {when}" if last else paint("never", "dim"))
+    problem = last_run_problem(cfg)
+    row("Last run", paint(problem, "red") if problem else paint("ok", "green"))
+    error = (read_json(cfg.state_dir / LAST_RUN_FILE, {}) or {}).get("error") or ""
+    for line in error.splitlines()[1:12]:
+        info(" " * 14 + line)
 
     print()
     print(paint("Repo: ", "bold") + tilde(cfg.repo))
@@ -1646,8 +1722,12 @@ def main(argv=None):
     worker = Worker(cfg.worker_url)
     export_args = {k: getattr(args, k, False) for k in ("with_prompts", "allow_unredacted", "exclude_flagged")}
 
+    locked = args.command in LOCKED_COMMANDS
     try:
-        with single_instance(cfg) if args.command in LOCKED_COMMANDS else contextlib.nullcontext():
+        with single_instance(cfg) if locked else contextlib.nullcontext():
+            if locked:
+                report_last_run(cfg)
+                record_run(cfg, {"command": args.command, "started": now_iso()})
             # Read under the lock: a run that waited must see the keys the earlier run saved
             state = State(cfg)
             if args.command == "setup":
@@ -1668,10 +1748,54 @@ def main(argv=None):
                 print(cfg.worker_url)
             elif args.command == "refile":
                 refile(cfg, worker, args.session, args.project)
+            if locked:
+                record_run(cfg, None)
     except CmSyncError as e:
         warn(f"cm-sync: {e}", "red")
+        if locked and "another cm-sync is still running" not in str(e):
+            finish_run(cfg, args.command, str(e))
         return 2
+    except Exception as e:
+        if locked:
+            finish_run(cfg, args.command, f"{type(e).__name__}: {e}")
+        raise
     return 0
+
+
+def now_iso():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def record_run(cfg, run):
+    """Write the in-flight or failed run to the state dir; None clears it after a run that finished cleanly."""
+    path = cfg.state_dir / LAST_RUN_FILE
+    if run is None:
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
+        return
+    write_text_atomic(path, json.dumps(run, indent=2) + "\n")
+
+
+def finish_run(cfg, command, error):
+    started = read_json(cfg.state_dir / LAST_RUN_FILE, {}).get("started") or now_iso()
+    record_run(cfg, {"command": command, "started": started, "finished": now_iso(), "error": error[:2000]})
+
+
+def last_run_problem(cfg):
+    """One line about the previous run when it failed or was cut off, else None."""
+    run = read_json(cfg.state_dir / LAST_RUN_FILE, None)
+    if not run:
+        return None
+    if run.get("error"):
+        return f"the {run.get('command')} run at {run.get('started')} failed: {run['error'].splitlines()[0]}"
+    return f"the {run.get('command')} run at {run.get('started')} was cut off before it finished (a hook timeout?)"
+
+
+def report_last_run(cfg):
+    problem = last_run_problem(cfg)
+    if problem:
+        # stdout, even with --quiet: a SessionStart hook's stdout reaches the session, its stderr does not
+        print(f"⚠ cm-sync: {problem}. Details: `cm-sync status`.")
 
 
 if __name__ == "__main__":
